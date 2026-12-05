@@ -1,11 +1,10 @@
 import React, {useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
-import { Canvas } from '@react-three/fiber';
-import { Vector3 } from 'three';
-import { PerspectiveCamera, Stars, Environment, Stats, Html, Sky } from '@react-three/drei';
-import { useThree } from '@react-three/fiber';
+import { Canvas, useFrame } from '@react-three/fiber';
+import { Vector3, Color, AmbientLight, DirectionalLight, HemisphereLight, Fog } from 'three';
+import { PerspectiveCamera, Stars, Environment, Stats, Sky } from '@react-three/drei';
 import { JsonView, allExpanded, darkStyles } from 'react-json-view-lite';
 import 'react-json-view-lite/dist/index.css';
-import { Upload, Download, Eye, Code, Save, FileJson, Map as MapIcon, Info, AlertCircle, X, Layers, Maximize, Zap, ZapOff, Copy, Volume2, VolumeX, Camera, Video, MousePointer2, Hammer, Eraser, Crop, Mountain, Waves, Droplet, EyeOff, Box, Activity, Crosshair, Grid, Search, Sprout, Scissors, RefreshCw, Play, Pause, Flame, CloudRain, RotateCcw } from 'lucide-react';
+import { Upload, Download, Eye, Code, Save, FileJson, Map as MapIcon, Info, AlertCircle, X, Layers, Maximize, Zap, ZapOff, Copy, Volume2, VolumeX, Camera, Video, MousePointer2, Hammer, Eraser, Crop, Mountain, Waves, Droplet, EyeOff, Box, Activity, Crosshair, Grid, Search, Sprout, Scissors, RefreshCw, Play, Pause, Flame, CloudRain, RotateCcw, Biohazard } from 'lucide-react';
 import { useEntityDictionary } from './contexts/EntityDictionaryContext';
 import { motion, AnimatePresence } from 'motion/react';
 import { loadTimberFile, saveTimberFile, getMapInfo, exportWorldAsJson } from './services/timberService';
@@ -18,6 +17,7 @@ import { EnglishCurriculum } from './components/EnglishCurriculum';
 import { DroughtlineHUD } from './components/DroughtlineHUD';
 import { RenderStatsOverlay, HeaderFpsBadge } from './components/RenderStatsOverlay';
 import { DroughtlineSim } from './game/sim';
+import { WaterBridge } from './game/waterBridge';
 import { cn } from './lib/utils';
 import { soundManager } from './utils/sound';
 import { clearCameraPose } from './lib/cameraPose';
@@ -73,10 +73,143 @@ function createSaveFromSim(sim: DroughtlineSim): TimberSave {
   };
 }
 
+const COL_TWILIGHT_END = new Color('#fff8ed');
+
+const DayNightLighting: React.FC<{ sim: DroughtlineSim; isCinematic: boolean }> = ({ sim, isCinematic }) => {
+  const ambRef = useRef<AmbientLight>(null);
+  const dirRef = useRef<DirectionalLight>(null);
+  const hemiRef = useRef<HemisphereLight>(null);
+  const fogRef = useRef<Fog>(null);
+  const colorTmp = useMemo(() => new Color(), []);
+  const fogTmp = useMemo(() => new Color(), []);
+  const lastLightStateRef = useRef<{ tod: number; wName: string; cin: boolean }>({ tod: -1, wName: '', cin: false });
+
+  useFrame(() => {
+    const tod = sim.timeOfDay;
+    const wName = sim.weather.eventName;
+    const last = lastLightStateRef.current;
+    if (Math.abs(tod - last.tod) < 0.0002 && wName === last.wName && isCinematic === last.cin) {
+      return;
+    }
+    last.tod = tod;
+    last.wName = wName;
+    last.cin = isCinematic;
+
+    // 0.0 = midnight, 0.25 = 06:00 sunrise, 0.5 = 12:00 noon, 0.75 = 18:00 sunset
+    const angle = (tod - 0.25) * Math.PI * 2;
+    const sunElev = Math.sin(angle); // -1..1
+    const daylight = Math.max(0, Math.min(1, (sunElev + 0.15) / 1.15));
+    const twilight = Math.max(0, 1 - Math.abs(sunElev) * 4.5);
+
+    const isStorm = wName === 'STORM' || wName === 'MONSOON';
+    const isDrought = wName === 'DROUGHT';
+    const stormDim = isStorm ? 0.65 : 1.0;
+
+    if (dirRef.current) {
+      const rx = Math.cos(angle) * 160;
+      const ry = Math.max(18, sunElev * 180 + 25);
+      const rz = 90 + Math.sin(angle * 0.5) * 35;
+      dirRef.current.position.set(rx, ry, rz);
+
+      const baseDir = isCinematic ? 2.4 : 1.85;
+      dirRef.current.intensity = (0.35 + daylight * baseDir) * stormDim;
+
+      if (twilight > 0.1) {
+        colorTmp.set('#ffaa66').lerp(COL_TWILIGHT_END, Math.max(0, sunElev));
+      } else if (daylight < 0.15) {
+        colorTmp.set('#7fa3d9'); // cool moonlight
+      } else if (isDrought) {
+        colorTmp.set('#ffdfb0');
+      } else if (isStorm) {
+        colorTmp.set('#b8c8d8');
+      } else {
+        colorTmp.set('#fff9ef');
+      }
+      dirRef.current.color.copy(colorTmp);
+    }
+
+    if (ambRef.current) {
+      const baseAmb = isCinematic ? 0.55 : 0.72;
+      ambRef.current.intensity = (0.32 + daylight * baseAmb) * (isStorm ? 0.85 : 1.0);
+    }
+
+    if (hemiRef.current) {
+      hemiRef.current.intensity = 0.25 + daylight * 0.35;
+    }
+
+    if (fogRef.current) {
+      if (isCinematic) {
+        fogTmp.set('#ffccaa');
+      } else if (isStorm) {
+        fogTmp.set('#1f262e');
+      } else if (daylight < 0.2) {
+        fogTmp.set('#0e131c');
+      } else if (twilight > 0.25) {
+        fogTmp.set('#332520');
+      } else if (isDrought) {
+        fogTmp.set('#2b2118');
+      } else {
+        fogTmp.set('#181c22');
+      }
+      fogRef.current.color.copy(fogTmp);
+    }
+  });
+
+  return (
+    <>
+      <fog ref={fogRef} attach="fog" args={[isCinematic ? '#ffccaa' : '#181c22', 120, isCinematic ? 1000 : 560]} />
+      <ambientLight ref={ambRef} intensity={0.75} />
+      <directionalLight
+        ref={dirRef}
+        position={[100, 150, 100]}
+        intensity={1.9}
+        color={isCinematic ? '#ffccaa' : '#fff9ef'}
+        castShadow
+        shadow-mapSize={[2048, 2048]}
+        shadow-camera-left={-200}
+        shadow-camera-right={200}
+        shadow-camera-top={200}
+        shadow-camera-bottom={-200}
+      />
+      <hemisphereLight ref={hemiRef} intensity={0.45} groundColor="#1a1612" />
+    </>
+  );
+};
+
 export default function App() {
   const tReactStart = performance.now();
   const simRef = useRef<DroughtlineSim>(new DroughtlineSim(256, 256, 32));
   const sim = simRef.current;
+  const bridgeRef = useRef<WaterBridge | null>(null);
+  const [waterBridgeReady, setWaterBridgeReady] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    const bridge = new WaterBridge();
+    bridgeRef.current = bridge;
+    bridge.init(sim.X, sim.Y, sim.Z, 8, sim.VOXEL, sim.N, sim.Z, 0.6)
+      .then(() => {
+        if (cancelled) return;
+        sim.waterBridge = bridge;
+        sim.syncWaterSourcesToBridge();
+        setWaterBridgeReady(true);
+        console.log('[WaterSolver] worker ready');
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.error('[WaterSolver] worker init failed, falling back to main-thread solver:', err);
+          sim.waterBridge = null;
+          setWaterBridgeReady(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (sim.waterBridge === bridge) {
+        sim.waterBridge = null;
+      }
+      setWaterBridgeReady(false);
+      bridge.dispose();
+    };
+  }, [sim]);
 
   const [save, setSave] = useState<TimberSave | null>(() => createSaveFromSim(sim));
   const [isSimRunning, setIsSimRunning] = useState(true);
@@ -93,14 +226,15 @@ export default function App() {
 
   useEffect(() => {
     (window as any).sim = sim;
-    (window as any).placeSpring = (x: number, y: number, rate = 0.5) => {
+    (window as any).placeSpring = (x: number, y: number, rate = 0.5, contamination = 0) => {
       const z = sim.HGT[y * sim.X + x] || 10;
+      const isBad = contamination > 0;
       const newEntity: Entity = {
-        Id: `spring-${Date.now()}`,
-        Template: 'WaterSource',
+        Id: `${isBad ? 'badwater' : 'spring'}-${Date.now()}`,
+        Template: isBad ? 'BadwaterSource' : 'WaterSource',
         Components: {
           BlockObject: { Coordinates: { X: x, Y: y, Z: z }, Orientation: 'Cw0' },
-          WaterSource: { SpecifiedStrength: rate, CurrentStrength: rate }
+          WaterSource: { SpecifiedStrength: rate, CurrentStrength: rate, Contamination: contamination }
         }
       };
       if (save?.world) {
@@ -111,20 +245,63 @@ export default function App() {
         setSave({ ...save, world: updated });
         sim.syncWaterSources(updated.Entities);
       } else {
-        sim.addWaterSource(x, y, rate);
+        sim.addWaterSource(x, y, rate, contamination);
       }
-      console.log(`Placed WaterSource at (${x}, ${y}, ${z}) with rate ${rate} L/tick`);
+      console.log(`Placed ${newEntity.Template} at (${x}, ${y}, ${z}) rate=${rate} contam=${contamination}`);
+    };
+    (window as any).placeStreamGauge = (x: number, y: number, zOverride?: number) => {
+      const cx = Math.max(0, Math.min(sim.X - 1, Math.round(x)));
+      const cy = Math.max(0, Math.min(sim.Y - 1, Math.round(y)));
+      const cz = typeof zOverride === 'number' ? Math.round(zOverride) : (sim.HGT[cy * sim.X + cx] || 1);
+      const gaugeEnt: Entity = {
+        Id: `stream-gauge-${Date.now()}`,
+        Template: 'StreamGauge.Folktails',
+        Components: {
+          BlockObject: { Coordinates: { X: cx, Y: cy, Z: cz }, Orientation: 'Cw0' },
+          StreamGauge: { DepthThreshold: 0.5, ContaminationThreshold: 0.1 }
+        }
+      };
+      if (save?.world) {
+        const updated = {
+          ...save.world,
+          Entities: [...(save.world.Entities || []), gaugeEnt]
+        };
+        setSave({ ...save, world: updated });
+        setSelectedEntity(gaugeEnt);
+        setSelectedVoxel(null);
+      }
+      console.log(`Placed StreamGauge.Folktails at (${cx}, ${cy}, ${cz})`);
+      return gaugeEnt;
     };
   }, [save, sim]);
+
+  const headerClockRef = useRef<HTMLSpanElement | null>(null);
+  const headerWeatherRef = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const updateHeaderTime = () => {
+      if (headerClockRef.current) {
+        headerClockRef.current.textContent = `DAY ${sim.day} · ${sim.formattedTime}`;
+      }
+      if (headerWeatherRef.current) {
+        headerWeatherRef.current.textContent = sim.weather.eventName;
+      }
+    };
+    updateHeaderTime();
+    const t = setInterval(updateHeaderTime, 250);
+    return () => clearInterval(t);
+  }, [sim]);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<'preview' | 'json'>('preview');
   const [selectedEntity, setSelectedEntity] = useState<Entity | null>(null);
+  const [selectedSimCreatureId, setSelectedSimCreatureId] = useState<number | null>(null);
+  const [selectedSimPlantId, setSelectedSimPlantId] = useState<number | null>(null);
   const [hoveredEntity, setHoveredEntity] = useState<Entity | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{ x: number, y: number, z: number } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [isEditingEntity, setIsEditingEntity] = useState(true);
+  const [, setInspectorPulse] = useState(0);
   const [currentTool, setCurrentTool] = useState<'select' | 'terrain' | 'resize' | 'cut_zone' | 'plant_zone'>('terrain');
   const [terrainSubTool, setTerrainSubTool] = useState<'add' | 'remove'>('add');
   const [cutSubTool, setCutSubTool] = useState<'add' | 'remove'>('add');
@@ -261,9 +438,44 @@ export default function App() {
     setSearchQuery(query);
     if (!query || !save?.world) return;
 
-    const entityById = save.world.Entities.find(e => e.Id === query);
+    const trimmed = query.trim();
+    const creMatch = trimmed.match(/^(?:CRE\s*#?|C#)(\d+)$/i);
+    if (creMatch) {
+      const cid = parseInt(creMatch[1], 10);
+      const foundC = sim.creatures.find(c => c.id === cid && c.alive);
+      if (foundC) {
+        setSelectedSimCreatureId(foundC.id);
+        setSelectedSimPlantId(null);
+        setSelectedEntity(null);
+        setSelectedVoxel(null);
+        const cx = Math.max(0, Math.min(sim.X - 1, Math.floor(foundC.x)));
+        const cy = Math.max(0, Math.min(sim.Y - 1, Math.floor(foundC.y)));
+        const cz = sim.HGT[cy * sim.X + cx] || 1;
+        setJumpTarget({ x: cx, y: cy, z: cz });
+        return;
+      }
+    }
+
+    const pltMatch = trimmed.match(/^(?:PLT\s*#?|P#)(\d+)$/i);
+    if (pltMatch) {
+      const pid = parseInt(pltMatch[1], 10);
+      const foundP = sim.plants.find(p => p.id === pid && p.alive);
+      if (foundP) {
+        setSelectedSimPlantId(foundP.id);
+        setSelectedSimCreatureId(null);
+        setSelectedEntity(null);
+        setSelectedVoxel(null);
+        const cz = sim.HGT[foundP.i] || 1;
+        setJumpTarget({ x: foundP.x, y: foundP.y, z: cz });
+        return;
+      }
+    }
+
+    const entityById = save.world.Entities.find(e => e.Id === trimmed);
     if (entityById) {
       setSelectedEntity(entityById);
+      setSelectedSimCreatureId(null);
+      setSelectedSimPlantId(null);
       setSelectedVoxel(null);
 
       const blockObj = entityById.Components?.BlockObject;
@@ -294,15 +506,27 @@ export default function App() {
 
       if (entityAtCoords) {
         setSelectedEntity(entityAtCoords);
+        setSelectedSimCreatureId(null);
+        setSelectedSimPlantId(null);
         setSelectedVoxel(null);
       } else {
         setSelectedEntity(null);
+        setSelectedSimCreatureId(null);
+        setSelectedSimPlantId(null);
         setSelectedVoxel({ x, y, z, val: 0 });
       }
       setJumpTarget({ x, y, z });
     }
   };
   const [selectedVoxel, setSelectedVoxel] = useState<{ x: number, y: number, z: number, val: number } | null>(null);
+
+  useEffect(() => {
+    if (selectedSimCreatureId === null && selectedSimPlantId === null && !selectedEntity && !selectedVoxel) return;
+    const timer = setInterval(() => {
+      setInspectorPulse(p => (p + 1) & 0x3fffffff);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [selectedSimCreatureId, selectedSimPlantId, selectedEntity, selectedVoxel]);
   const [hoveredVoxel, setHoveredVoxel] = useState<{ x: number, y: number, z: number, val: number } | null>(null);
   const [sliceZ, setSliceZ] = useState<number | null>(null);
   const [showOrigin, setShowOrigin] = useState(false);
@@ -412,7 +636,9 @@ export default function App() {
       if (isSelecting) {
         accumulator = 0;
       } else if (isSimRunning) {
-        const targetTPS = simSpeed === 100 ? 300 : (simSpeed === 10 ? 120 : 30);
+        // Performance-optimal TPS profile:
+        // 0.5x=5 TPS, 1x=10 TPS (1 tick / 6 frames @ 60fps), 10x=50 TPS, 100x=100 TPS
+        const targetTPS = simSpeed === 100 ? 100 : (simSpeed === 10 ? 50 : (simSpeed === 1 ? 10 : 5));
         const tickStep = 1000 / targetTPS;
         accumulator += dt;
 
@@ -420,16 +646,17 @@ export default function App() {
           accumulator = tickStep * 3;
         }
 
-        const maxTicksPerFrame = Math.min(3, simSpeed === 100 ? 3 : (simSpeed === 10 ? 3 : 2));
+        const maxTicksPerFrame = simSpeed === 100 ? 2 : (simSpeed === 10 ? 2 : 1);
         let ticksExecuted = 0;
         const t0 = performance.now();
 
         while (accumulator >= tickStep && ticksExecuted < maxTicksPerFrame) {
+          if (sim.waterBridge) sim.waterBridge.tick();
           sim.tick();
           accumulator -= tickStep;
           ticksExecuted++;
           tickCounter++;
-          if (performance.now() - t0 > 3) {
+          if (performance.now() - t0 > 4) {
             break;
           }
         }
@@ -451,6 +678,8 @@ export default function App() {
           lastRenderTime = now;
           simRenderVersionRef.current++;
         }
+      } else {
+        frameMetrics.recordTick(0);
       }
       animId = requestAnimationFrame(loop);
     };
@@ -786,6 +1015,7 @@ export default function App() {
     try {
       console.log('[SAVE] Starting save operation...');
       await new Promise(resolve => setTimeout(resolve, 50));
+      sim.syncToWorld(save.world);
 
       const blob = await saveTimberFile(save);
       console.log('[SAVE] Save completed, downloading...');
@@ -804,11 +1034,12 @@ export default function App() {
     } finally {
       setIsSaving(false);
     }
-  }, [save, isSaving]);
+  }, [save, isSaving, sim]);
 
   const handleExportJson = useCallback(() => {
     if (!save) return;
     try {
+      sim.syncToWorld(save.world);
       const blob = exportWorldAsJson(save.world);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -819,7 +1050,7 @@ export default function App() {
     } catch (err) {
       setError('Failed to export JSON');
     }
-  }, [save]);
+  }, [save, sim]);
 
   const sizeX = save?.world ? getMapInfo(save.world).sizeX : 100;
   const sizeY = save?.world ? getMapInfo(save.world).sizeY : 100;
@@ -837,7 +1068,10 @@ export default function App() {
               <div>
                 <div className="flex items-center gap-2">
                   <h1 className="text-base font-black tracking-wider text-white">DROUGHTLINE v3</h1>
-                  <span className="text-[10px] bg-amber-500/20 text-[#ffa028] px-2 py-0.5 rounded font-mono font-bold">
+                  <span ref={headerClockRef} className="text-[10px] bg-zinc-800 text-amber-300 border border-white/10 px-2 py-0.5 rounded font-mono font-bold">
+                    DAY {sim.day} · {sim.formattedTime}
+                  </span>
+                  <span ref={headerWeatherRef} className="text-[10px] bg-amber-500/20 text-[#ffa028] px-2 py-0.5 rounded font-mono font-bold">
                     {sim.weather.eventName}
                   </span>
                 </div>
@@ -863,17 +1097,17 @@ export default function App() {
                 </button>
 
                 <div className="flex bg-black/40 rounded-lg p-0.5 border border-white/5">
-                  {[1, 10, 100].map(s => (
+                  {[0.5, 1, 10, 100].map(s => (
                     <button
                       key={s}
                       onClick={() => {
                         soundManager.playClick();
                         setSimSpeed(s);
                       }}
-                      className={`px-2.5 py-1 text-xs font-mono font-bold rounded ${
+                      className={`px-2 py-1 text-xs font-mono font-bold rounded ${
                         simSpeed === s ? 'bg-[#ffa028] text-black' : 'text-zinc-400 hover:text-white'
                       }`}
-                      title={`Run at ${s}x speed (${s === 1 ? '1' : s === 10 ? '2' : '3'} key)`}
+                      title={`Run at ${s}x speed`}
                     >
                       {s}×
                     </button>
@@ -883,7 +1117,7 @@ export default function App() {
                 <button
                   onClick={() => {
                     soundManager.playClick();
-                    sim.triggerDrought(500);
+                    sim.triggerDrought(480);
                     setSimRenderVersion(v => v + 1);
                   }}
                   className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition-all ${
@@ -891,10 +1125,50 @@ export default function App() {
                       ? 'bg-amber-600 text-black shadow-lg animate-pulse'
                       : 'bg-amber-950/60 hover:bg-amber-900 border border-amber-500/30 text-[#ffa028]'
                   }`}
-                  title="Trigger 500-tick drought (Alt+D key)"
+                  title="Trigger 2-day drought (Alt+D key)"
                 >
                   <Flame className="w-3.5 h-3.5" />
                   DROUGHT
+                </button>
+
+                {/* Quick Badwater Source spawn / inspect */}
+                <button
+                  onClick={() => {
+                    soundManager.playClick();
+                    if (!save?.world) return;
+                    const existing = save.world.Entities?.find(
+                      e => e.Template === 'BadwaterSource' || (e.Components?.WaterSource?.Contamination ?? 0) > 0
+                    );
+                    if (existing) {
+                      setIsPhotoMode(false);
+                      setSelectedEntity(existing);
+                      setSelectedVoxel(null);
+                      const coords = existing.Components?.BlockObject?.Coordinates;
+                      if (coords) setJumpTarget({ x: coords.X, y: coords.Y, z: coords.Z });
+                    } else {
+                      const bx = 195, by = 45;
+                      const bz = sim.HGT[by * sim.X + bx] || 12;
+                      const badEnt: Entity = {
+                        Id: `badwater-spring-${Date.now()}`,
+                        Template: 'BadwaterSource',
+                        Components: {
+                          BlockObject: { Coordinates: { X: bx, Y: by, Z: bz }, Orientation: 'Cw0' },
+                          WaterSource: { SpecifiedStrength: 0.4, CurrentStrength: 0.4, Contamination: 1.0 }
+                        }
+                      };
+                      const updated = { ...save.world, Entities: [...(save.world.Entities || []), badEnt] };
+                      setSave({ ...save, world: updated });
+                      sim.syncWaterSources(updated.Entities);
+                      setSelectedEntity(badEnt);
+                      setSelectedVoxel(null);
+                      setJumpTarget({ x: bx, y: by, z: bz });
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 bg-orange-950/70 hover:bg-orange-900 border border-orange-500/40 text-orange-400 transition-all"
+                  title="Spawn or inspect Badwater Source"
+                >
+                  <Biohazard className="w-3.5 h-3.5" />
+                  BADWATER
                 </button>
 
                 {/* Quick Water Source flow rate & selector */}
@@ -962,7 +1236,10 @@ export default function App() {
                     <Layers className="w-4 h-4" /> Models
                   </button>
                   <button
-                    onClick={() => setView('json')}
+                    onClick={() => {
+                      sim.syncToWorld(save.world);
+                      setView('json');
+                    }}
                     className={cn(
                       "px-3 py-1.5 rounded-md text-sm font-semibold transition-all flex items-center gap-1.5",
                       view === 'json' ? "bg-zinc-700 text-white shadow-sm" : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/50"
@@ -1185,22 +1462,9 @@ export default function App() {
                       dpr={isLowQuality ? 1 : [1, 2]}
                     >
                       <PerspectiveCamera makeDefault position={[sizeX, Math.max(sizeX, sizeY), sizeY]} fov={45} />
-                      <fog attach="fog" args={[isCinematic ? '#ffccaa' : '#18181b', 100, isCinematic ? 1000 : 500]} />
                       <axesHelper args={[200]} />
                       {isCinematic && <Sky sunPosition={[100, 20, 100]} turbidity={0.1} rayleigh={0.5} />}
-                      <ambientLight intensity={isCinematic ? 0.8 : 1.5} />
-                      <directionalLight
-                        position={[100, 150, 100]}
-                        intensity={isCinematic ? 3.5 : 2.5}
-                        color={isCinematic ? "#ffccaa" : "#ffffff"}
-                        castShadow
-                        shadow-mapSize={[2048, 2048]}
-                        shadow-camera-left={-200}
-                        shadow-camera-right={200}
-                        shadow-camera-top={200}
-                        shadow-camera-bottom={-200}
-                      />
-                      <hemisphereLight intensity={0.5} groundColor="#000000" />
+                      <DayNightLighting sim={sim} isCinematic={isCinematic} />
                       <Environment preset={isCinematic ? "sunset" : "city"} environmentIntensity={0.25} />
                       <Stars radius={1000} depth={500} count={10000} factor={7} saturation={0} fade speed={1} />
 
@@ -1230,6 +1494,7 @@ export default function App() {
                                   showWireframe={showWireframe}
                                   simSurface={sim.SURFACE}
                                   simSoil={sim.SOIL}
+                                  simContam={sim.SOIL_CONTAM}
                                   simVersion={simRenderVersionRef.current}
                                   raycastEnabled={true}
                                   onPointerDown={handlePointerDown}
@@ -1247,11 +1512,15 @@ export default function App() {
                                     if (currentTool !== 'select') return;
                                     if (button === 2) {
                                       setSelectedEntity(null);
+                                      setSelectedSimCreatureId(null);
+                                      setSelectedSimPlantId(null);
                                       setSelectedVoxel(null);
                                     } else {
                                       soundManager.playSelect();
                                       setSelectedVoxel(v);
                                       setSelectedEntity(null);
+                                      setSelectedSimCreatureId(null);
+                                      setSelectedSimPlantId(null);
                                     }
                                   }}
                                 />
@@ -1269,42 +1538,78 @@ export default function App() {
                                 />
                               )}
                               {showEntities && (
-                                <EntitiesPreview
-                                  world={save.world}
-                                  sizeX={sizeX}
-                                  sizeY={sizeY}
-                                  sliceZ={sliceZ}
-                                  showOrigin={showOrigin}
-                                  showWireframe={showWireframe}
-                                  selectedEntity={selectedEntity}
-                                  hoveredEntity={hoveredEntity}
-                                  raycastEnabled={currentTool === 'select'}
-                                  onEntityClick={(e, button) => {
-                                    // [FIX] Explicit tool check
-                                    if (currentTool !== 'select') return;
-                                    if (button === 2) {
-                                      setSelectedEntity(null);
-                                      setSelectedVoxel(null);
-                                    } else {
-                                      soundManager.playSelect();
-                                      setSelectedEntity(e);
-                                      setSelectedVoxel(null);
-                                      if (e.Template) {
-                                        setEditingTemplate(e.Template);
+                                <>
+                                  <EntitiesPreview
+                                    world={save.world}
+                                    sizeX={sizeX}
+                                    sizeY={sizeY}
+                                    sliceZ={sliceZ}
+                                    showOrigin={showOrigin}
+                                    showWireframe={showWireframe}
+                                    selectedEntity={selectedEntity}
+                                    hoveredEntity={hoveredEntity}
+                                    raycastEnabled={currentTool === 'select'}
+                                    onEntityClick={(e, button) => {
+                                      if (currentTool !== 'select') return;
+                                      if (button === 2) {
+                                        setSelectedEntity(null);
+                                        setSelectedSimCreatureId(null);
+                                        setSelectedSimPlantId(null);
+                                        setSelectedVoxel(null);
+                                      } else {
+                                        soundManager.playSelect();
+                                        setSelectedEntity(e);
+                                        setSelectedSimCreatureId(null);
+                                        setSelectedSimPlantId(null);
+                                        setSelectedVoxel(null);
+                                        if (e.Template) {
+                                          setEditingTemplate(e.Template);
+                                        }
                                       }
-                                    }
-                                  }}
-                                  onEntityHover={(e) => {
-                                    if (currentTool === 'select') {
-                                      setHoveredEntity(e);
-                                    } else {
-                                      setHoveredEntity(null);
-                                    }
-                                  }}
-                                />
+                                    }}
+                                    onEntityHover={(e) => {
+                                      if (currentTool === 'select') {
+                                        setHoveredEntity(e);
+                                      } else {
+                                        setHoveredEntity(null);
+                                      }
+                                    }}
+                                  />
+                                  <SimCreaturesPreview
+                                    sim={sim}
+                                    simVersion={simRenderVersionRef.current}
+                                    raycastEnabled={currentTool === 'select'}
+                                    selectedCreatureId={selectedSimCreatureId}
+                                    selectedPlantId={selectedSimPlantId}
+                                    onCreatureClick={(creatureId, button) => {
+                                      if (currentTool !== 'select') return;
+                                      if (button === 2) {
+                                        setSelectedSimCreatureId(null);
+                                        setSelectedSimPlantId(null);
+                                      } else {
+                                        soundManager.playSelect();
+                                        setSelectedSimCreatureId(creatureId);
+                                        setSelectedSimPlantId(null);
+                                        setSelectedEntity(null);
+                                        setSelectedVoxel(null);
+                                      }
+                                    }}
+                                    onPlantClick={(plantId, button) => {
+                                      if (currentTool !== 'select') return;
+                                      if (button === 2) {
+                                        setSelectedSimCreatureId(null);
+                                        setSelectedSimPlantId(null);
+                                      } else {
+                                        soundManager.playSelect();
+                                        setSelectedSimPlantId(plantId);
+                                        setSelectedSimCreatureId(null);
+                                        setSelectedEntity(null);
+                                        setSelectedVoxel(null);
+                                      }
+                                    }}
+                                  />
+                                </>
                               )}
-                              {/* 3D Simulation Creatures and Plants */}
-                              <SimCreaturesPreview sim={sim} simVersion={simRenderVersionRef.current} />
                               {showWater && (
                                 <WaterPreview
                                   world={save.world}
@@ -1319,16 +1624,20 @@ export default function App() {
                                   simHgt={sim.HGT}
                                   simVersion={simRenderVersionRef.current}
                                   raycastEnabled={false}
-                                  simWaterMulti={(sim as any).water?.waterMulti}
+                                  simWaterMulti={waterBridgeReady && sim.waterBridge?.ready ? sim.waterBridge.waterMulti : sim.water.waterMulti}
                                   maxWaterLevels={(sim as any).water?.maxWaterLevels ?? 3}
                                   onWaterClick={(v, button) => {
                                     if (button === 2) {
                                       setSelectedEntity(null);
+                                      setSelectedSimCreatureId(null);
+                                      setSelectedSimPlantId(null);
                                       setSelectedVoxel(null);
                                     } else {
                                       soundManager.playSelect();
                                       setSelectedVoxel(v);
                                       setSelectedEntity(null);
+                                      setSelectedSimCreatureId(null);
+                                      setSelectedSimPlantId(null);
                                     }
                                   }}
                                 />
@@ -1694,9 +2003,20 @@ export default function App() {
                     )}
 
                     <AnimatePresence>
-                      {(selectedEntity || selectedVoxel) && !isPhotoMode && (
+                      {(selectedEntity || selectedVoxel || selectedSimCreatureId !== null || selectedSimPlantId !== null) && !isPhotoMode && (() => {
+                        const inspectedCreature = selectedSimCreatureId !== null
+                          ? sim.creatures.find(c => c.id === selectedSimCreatureId) ?? null
+                          : null;
+                        const inspectedPlant = selectedSimPlantId !== null
+                          ? sim.plants.find(p => p.id === selectedSimPlantId) ?? null
+                          : null;
+                        const inspectorKey = selectedEntity?.Id
+                          || (selectedSimCreatureId !== null ? `cre-${selectedSimCreatureId}` : null)
+                          || (selectedSimPlantId !== null ? `plt-${selectedSimPlantId}` : null)
+                          || `voxel-${selectedVoxel?.x}-${selectedVoxel?.y}-${selectedVoxel?.z}`;
+                        return (
                         <motion.div
-                          key={selectedEntity?.Id || `voxel-${selectedVoxel?.x}-${selectedVoxel?.y}-${selectedVoxel?.z}`}
+                          key={inspectorKey}
                           initial={{ opacity: 0, x: 20 }}
                           animate={{ opacity: 1, x: 0 }}
                           exit={{ opacity: 0, x: 20 }}
@@ -1705,6 +2025,8 @@ export default function App() {
                             if (e.target === e.currentTarget) {
                               e.preventDefault();
                               setSelectedEntity(null);
+                              setSelectedSimCreatureId(null);
+                              setSelectedSimPlantId(null);
                               setSelectedVoxel(null);
                             }
                           }}
@@ -1713,10 +2035,22 @@ export default function App() {
                             <div className="flex items-center justify-between">
                               <div>
                                 <h3 className="text-sm font-bold text-emerald-400">
-                                  {selectedEntity ? 'Entity Inspector' : 'Terrain Inspector'}
+                                  {selectedEntity
+                                    ? 'Entity Inspector'
+                                    : inspectedCreature
+                                      ? 'Creature Entity'
+                                      : inspectedPlant
+                                        ? 'Plant Entity'
+                                        : 'Terrain Inspector'}
                                 </h3>
-                                <p className="text-[11px] font-mono text-emerald-300/80 uppercase tracking-tight truncate w-30">
-                                  {selectedEntity ? selectedEntity.Id : `Voxel at ${selectedVoxel?.x}, ${selectedVoxel?.y}, ${selectedVoxel?.z}`}
+                                <p className="text-[11px] font-mono text-emerald-300/80 uppercase tracking-tight truncate w-44">
+                                  {selectedEntity
+                                    ? selectedEntity.Id
+                                    : inspectedCreature
+                                      ? `CRE #${inspectedCreature.id} · ${inspectedCreature.alive ? 'ALIVE' : 'DEAD'}`
+                                      : inspectedPlant
+                                        ? `PLT #${inspectedPlant.id} · ${sim.species[inspectedPlant.sp]?.name || 'flora'}`
+                                        : `Voxel at ${selectedVoxel?.x}, ${selectedVoxel?.y}, ${selectedVoxel?.z}`}
                                 </p>
                               </div>
                               <div className="flex gap-1">
@@ -1743,25 +2077,25 @@ export default function App() {
                                     </button>
                                   </>
                                 )}
-                                {(selectedEntity || selectedVoxel) && (
-                                  <button
-                                    onClick={() => {
-                                      setSelectedEntity(null);
-                                      setSelectedVoxel(null);
-                                      setIsEditingEntity(false);
-                                    }}
-                                    className="p-1.5 hover:bg-white/5 rounded-lg transition-colors"
-                                  >
-                                    <X className="w-4 h-4 text-zinc-400" />
-                                  </button>
-                                )}
+                                <button
+                                  onClick={() => {
+                                    setSelectedEntity(null);
+                                    setSelectedSimCreatureId(null);
+                                    setSelectedSimPlantId(null);
+                                    setSelectedVoxel(null);
+                                    setIsEditingEntity(false);
+                                  }}
+                                  className="p-1.5 hover:bg-white/5 rounded-lg transition-colors"
+                                >
+                                  <X className="w-4 h-4 text-zinc-400" />
+                                </button>
                               </div>
                             </div>
 
                             <div className="relative group/search">
                               <input
                                 type="text"
-                                placeholder="Paste ID or X,Y,Z"
+                                placeholder="ID, C#12, P#45, or X,Y,Z"
                                 value={searchQuery}
                                 onChange={(e) => handleSearch(e.target.value)}
                                 onContextMenu={async (e) => {
@@ -1788,6 +2122,184 @@ export default function App() {
 
                           <div className="flex-1 overflow-auto p-4 custom-scrollbar">
                             <div className="space-y-6">
+                              {inspectedCreature && (() => {
+                                const cx = Math.max(0, Math.min(sim.X - 1, Math.floor(inspectedCreature.x)));
+                                const cy = Math.max(0, Math.min(sim.Y - 1, Math.floor(inspectedCreature.y)));
+                                const cz = sim.HGT[cy * sim.X + cx] || 0;
+                                const hydration = Math.max(0, Math.min(100, 100 - inspectedCreature.thirst));
+                                const satiety = Math.max(0, Math.min(100, 100 - inspectedCreature.hunger));
+                                const agePct = Math.min(100, (inspectedCreature.age / sim.MAXAGE) * 100);
+                                const intentLabel = (inspectedCreature.intent || 'wander').replace('_', ' ').toUpperCase();
+                                const intentBadge = inspectedCreature.intent === 'drink'
+                                  ? 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+                                  : inspectedCreature.intent === 'forage'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                                    : inspectedCreature.intent === 'avoid_badwater'
+                                      ? 'bg-purple-500/20 text-purple-300 border-purple-500/30'
+                                      : 'bg-zinc-700/50 text-zinc-300 border-white/10';
+                                return (
+                                  <>
+                                    <div className="flex items-center justify-between bg-zinc-800/60 border border-white/10 rounded-xl p-3">
+                                      <div>
+                                        <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">Current Instinct</span>
+                                        <span className={`inline-block mt-1 px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${intentBadge}`}>
+                                          {intentLabel}
+                                        </span>
+                                      </div>
+                                      <button
+                                        onClick={() => setJumpTarget({ x: cx, y: cy, z: Math.max(1, cz) })}
+                                        className="px-2.5 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-[11px] font-semibold transition-colors"
+                                      >
+                                        Focus
+                                      </button>
+                                    </div>
+
+                                    <div className="space-y-3 bg-zinc-800/40 border border-white/5 rounded-xl p-3">
+                                      {[
+                                        { label: 'Health', val: inspectedCreature.health, bar: 'bg-emerald-500', text: 'text-emerald-300' },
+                                        { label: 'Hydration', val: hydration, bar: 'bg-sky-500', text: 'text-sky-300' },
+                                        { label: 'Satiety (Food)', val: satiety, bar: 'bg-amber-400', text: 'text-amber-300' },
+                                        { label: 'Sickness', val: inspectedCreature.sickness, bar: 'bg-purple-500', text: 'text-purple-300' },
+                                      ].map(s => (
+                                        <div key={s.label}>
+                                          <div className="flex justify-between text-[11px] font-mono mb-1">
+                                            <span className="text-zinc-400">{s.label}</span>
+                                            <span className={s.text}>{s.val.toFixed(1)}%</span>
+                                          </div>
+                                          <div className="h-1.5 bg-zinc-900 rounded-full overflow-hidden">
+                                            <div className={`h-full ${s.bar} transition-all`} style={{ width: `${Math.max(0, Math.min(100, s.val))}%` }} />
+                                          </div>
+                                        </div>
+                                      ))}
+                                      <div>
+                                        <div className="flex justify-between text-[11px] font-mono mb-1">
+                                          <span className="text-zinc-400">Age</span>
+                                          <span className="text-zinc-200">{Math.round(inspectedCreature.age)} / {sim.MAXAGE}t ({agePct.toFixed(0)}%)</span>
+                                        </div>
+                                        <div className="h-1.5 bg-zinc-900 rounded-full overflow-hidden">
+                                          <div className="h-full bg-zinc-400 transition-all" style={{ width: `${agePct}%` }} />
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-2 text-xs font-mono">
+                                      <div className="bg-zinc-800/50 rounded-lg p-2.5 border border-white/5">
+                                        <span className="text-[10px] text-zinc-400 block uppercase">Position</span>
+                                        <span className="text-zinc-200">{inspectedCreature.x.toFixed(1)}, {inspectedCreature.y.toFixed(1)}, z{cz}</span>
+                                      </div>
+                                      <div className="bg-zinc-800/50 rounded-lg p-2.5 border border-white/5">
+                                        <span className="text-[10px] text-zinc-400 block uppercase">Target</span>
+                                        <span className="text-zinc-200">{inspectedCreature.hasT ? `${inspectedCreature.tx.toFixed(1)}, ${inspectedCreature.ty.toFixed(1)}` : 'Idle'}</span>
+                                      </div>
+                                    </div>
+
+                                    <div>
+                                      <label className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block mb-2">Manage Entity</label>
+                                      <div className="grid grid-cols-2 gap-2">
+                                        <button
+                                          onClick={() => { inspectedCreature.thirst = 0; setInspectorPulse(p => p + 1); }}
+                                          className="py-1.5 px-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/30 text-sky-200 text-xs font-medium"
+                                        >
+                                          Hydrate
+                                        </button>
+                                        <button
+                                          onClick={() => { inspectedCreature.hunger = 0; setInspectorPulse(p => p + 1); }}
+                                          className="py-1.5 px-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 text-amber-200 text-xs font-medium"
+                                        >
+                                          Feed
+                                        </button>
+                                        <button
+                                          onClick={() => { inspectedCreature.sickness = 0; inspectedCreature.health = 100; setInspectorPulse(p => p + 1); }}
+                                          className="py-1.5 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 text-emerald-200 text-xs font-medium"
+                                        >
+                                          Heal / Cure
+                                        </button>
+                                        <button
+                                          onClick={() => {
+                                            inspectedCreature.alive = false;
+                                            sim.animalSim.creaturesAlive = sim.creatures.filter(c => c.alive).length;
+                                            setSelectedSimCreatureId(null);
+                                          }}
+                                          className="py-1.5 px-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/30 text-rose-200 text-xs font-medium"
+                                        >
+                                          Remove
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </>
+                                );
+                              })()}
+
+                              {inspectedPlant && (() => {
+                                const spName = sim.species[inspectedPlant.sp]?.name || 'flora';
+                                const cz = sim.HGT[inspectedPlant.i] || 0;
+                                const localSoil = sim.SOIL[inspectedPlant.i] || 0;
+                                const localCont = sim.SOIL_CONTAM[inspectedPlant.i] || 0;
+                                return (
+                                  <>
+                                    <div className="flex items-center justify-between bg-zinc-800/60 border border-white/10 rounded-xl p-3">
+                                      <div>
+                                        <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-400 block">Flora Species</span>
+                                        <span className="text-sm font-bold text-emerald-300 capitalize">{spName}</span>
+                                      </div>
+                                      <button
+                                        onClick={() => setJumpTarget({ x: inspectedPlant.x, y: inspectedPlant.y, z: Math.max(1, cz) })}
+                                        className="px-2.5 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-[11px] font-semibold transition-colors"
+                                      >
+                                        Focus
+                                      </button>
+                                    </div>
+
+                                    <div className="space-y-3 bg-zinc-800/40 border border-white/5 rounded-xl p-3 font-mono text-xs">
+                                      <div className="flex justify-between">
+                                        <span className="text-zinc-400">Biomass:</span>
+                                        <span className="text-emerald-300">{inspectedPlant.b.toFixed(2)}</span>
+                                      </div>
+                                      <div className="flex justify-between">
+                                        <span className="text-zinc-400">Tolerance:</span>
+                                        <span className="text-zinc-200">{inspectedPlant.tol.toFixed(2)}</span>
+                                      </div>
+                                      <div className="flex justify-between">
+                                        <span className="text-zinc-400">Stress:</span>
+                                        <span className={inspectedPlant.stress > 100 ? 'text-amber-400' : 'text-zinc-200'}>{Math.round(inspectedPlant.stress)} / 220</span>
+                                      </div>
+                                      <div className="flex justify-between">
+                                        <span className="text-zinc-400">Soil Moisture:</span>
+                                        <span className="text-sky-300">{(localSoil * 100).toFixed(1)}%</span>
+                                      </div>
+                                      <div className="flex justify-between">
+                                        <span className="text-zinc-400">Soil Contam:</span>
+                                        <span className={localCont > 0.15 ? 'text-purple-400' : 'text-zinc-300'}>{(localCont * 100).toFixed(1)}%</span>
+                                      </div>
+                                      <div className="flex justify-between">
+                                        <span className="text-zinc-400">Coordinates:</span>
+                                        <span className="text-zinc-200">{inspectedPlant.x}, {inspectedPlant.y}, z{cz}</span>
+                                      </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <button
+                                        onClick={() => { inspectedPlant.b = Math.min(2.0, inspectedPlant.b + 0.5); inspectedPlant.stress = 0; setInspectorPulse(p => p + 1); }}
+                                        className="py-1.5 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 text-emerald-200 text-xs font-medium"
+                                      >
+                                        Boost Growth
+                                      </button>
+                                      <button
+                                        onClick={() => {
+                                          inspectedPlant.alive = false;
+                                          sim.plantSim.plantsAlive = sim.plants.filter(p => p.alive).length;
+                                          sim.plantSim.rebuildGrid(sim.X);
+                                          setSelectedSimPlantId(null);
+                                        }}
+                                        className="py-1.5 px-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/30 text-rose-200 text-xs font-medium"
+                                      >
+                                        Remove
+                                      </button>
+                                    </div>
+                                  </>
+                                );
+                              })()}
+
                               {selectedEntity && (
                                 <>
                                   <div className="flex justify-end">
@@ -1829,7 +2341,7 @@ export default function App() {
                                     </div>
                                   )}
 
-                                  {(selectedEntity.Template === 'WaterSource' || selectedEntity.Components?.WaterSource) && (
+                                  {(selectedEntity.Template === 'WaterSource' || selectedEntity.Template?.includes('BadwaterSource') || selectedEntity.Components?.WaterSource || selectedEntity.Components?.BadwaterSource) && (
                                     <div className="bg-sky-950/40 rounded-xl p-3 border border-sky-500/30 space-y-3">
                                       <div className="flex items-center justify-between">
                                         <div className="flex items-center gap-2">
@@ -1837,20 +2349,71 @@ export default function App() {
                                           <span className="text-xs font-bold text-sky-200">Water Source Specifications</span>
                                         </div>
                                         <span className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold ${
-                                          (selectedEntity.Components?.WaterSource?.CurrentStrength ?? 0) > 0
-                                            ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                                            : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+                                          (selectedEntity.Components?.WaterSource?.Contamination ?? (selectedEntity.Template?.includes('BadwaterSource') ? 1 : 0)) > 0.1
+                                            ? 'bg-orange-500/20 text-orange-300 border border-orange-500/40'
+                                            : (selectedEntity.Components?.WaterSource?.CurrentStrength ?? 0) > 0
+                                              ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                              : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
                                         }`}>
-                                          {(selectedEntity.Components?.WaterSource?.CurrentStrength ?? 0) > 0 ? 'EMITTING' : 'OFF'}
+                                          {(selectedEntity.Components?.WaterSource?.Contamination ?? (selectedEntity.Template?.includes('BadwaterSource') ? 1 : 0)) > 0.1
+                                            ? 'BADWATER'
+                                            : ((selectedEntity.Components?.WaterSource?.CurrentStrength ?? 0) > 0 ? 'EMITTING' : 'OFF')}
                                         </span>
+                                      </div>
+                                      {selectedEntity.Components?.BlockObject?.Coordinates && (() => {
+                                        const sc = selectedEntity.Components.BlockObject.Coordinates;
+                                        const sIdx = Math.round(sc.Y) * sim.X + Math.round(sc.X);
+                                        const liveD = (sIdx >= 0 && sIdx < sim.N) ? sim.WATER[sIdx] : 0;
+                                        const liveC = (sIdx >= 0 && sIdx < sim.N) ? sim.WATER_CONTAM[sIdx] : 0;
+                                        return (
+                                          <div className="grid grid-cols-2 gap-2 text-[11px] font-mono bg-zinc-900/60 rounded-lg p-2 border border-white/5">
+                                            <div><span className="text-zinc-400">Live Depth: </span><span className="text-sky-300">{liveD.toFixed(3)}</span></div>
+                                            <div><span className="text-zinc-400">Contam: </span><span className={liveC > 0.05 ? 'text-orange-300' : 'text-zinc-300'}>{(liveC * 100).toFixed(0)}%</span></div>
+                                          </div>
+                                        );
+                                      })()}
+
+                                      {/* Contamination Slider */}
+                                      <div>
+                                        <div className="flex justify-between items-center text-xs mb-1">
+                                          <span className="text-zinc-300 font-medium">Badwater Contamination:</span>
+                                          <span className="font-mono text-orange-400 font-bold">
+                                            {Math.round((selectedEntity.Components?.WaterSource?.Contamination ?? (selectedEntity.Template?.includes('BadwaterSource') ? 1 : 0)) * 100)}%
+                                          </span>
+                                        </div>
+                                        <div className="flex gap-2 items-center">
+                                          <input
+                                            type="range"
+                                            min="0"
+                                            max="1"
+                                            step="0.05"
+                                            value={selectedEntity.Components?.WaterSource?.Contamination ?? (selectedEntity.Template?.includes('BadwaterSource') ? 1 : 0)}
+                                            onChange={(e) => {
+                                              const val = parseFloat(e.target.value);
+                                              updateEntityComponent(selectedEntity.Id, 'WaterSource', ['Contamination'], val);
+                                            }}
+                                            className="flex-1 accent-orange-500 cursor-pointer h-1.5 bg-zinc-800 rounded-lg"
+                                          />
+                                          <button
+                                            onClick={() => {
+                                              const cur = selectedEntity.Components?.WaterSource?.Contamination ?? (selectedEntity.Template?.includes('BadwaterSource') ? 1 : 0);
+                                              updateEntityComponent(selectedEntity.Id, 'WaterSource', ['Contamination'], cur > 0.1 ? 0 : 1.0);
+                                            }}
+                                            className="px-2 py-0.5 text-[10px] font-bold rounded bg-orange-950/60 hover:bg-orange-900 border border-orange-500/30 text-orange-300"
+                                          >
+                                            Toggle
+                                          </button>
+                                        </div>
                                       </div>
 
                                       {/* Current Flow Rate */}
                                       <div>
                                         <div className="flex justify-between items-center text-xs mb-1">
-                                          <span className="text-zinc-300 font-medium">Current Flow (L/tick):</span>
+                                          <span className="text-zinc-300 font-medium">
+                                            Current Flow ({sim.isTimberbornSourceRate ? 'cms' : 'L/tick'}):
+                                          </span>
                                           <span className="font-mono text-sky-400 font-bold">
-                                            {(selectedEntity.Components?.WaterSource?.CurrentStrength ?? 0.5).toFixed(2)} L/t
+                                            {(selectedEntity.Components?.WaterSource?.CurrentStrength ?? 0.5).toFixed(2)} {sim.isTimberbornSourceRate ? 'cms' : 'L/t'}
                                           </span>
                                         </div>
                                         <div className="flex gap-2 items-center">
@@ -1884,9 +2447,11 @@ export default function App() {
                                       {/* Max / Specified Flow Rate */}
                                       <div>
                                         <div className="flex justify-between items-center text-xs mb-1">
-                                          <span className="text-zinc-300 font-medium">Max Flow / Specified (L/tick):</span>
+                                          <span className="text-zinc-300 font-medium">
+                                            Max Flow / Specified ({sim.isTimberbornSourceRate ? 'cms' : 'L/tick'}):
+                                          </span>
                                           <span className="font-mono text-cyan-400 font-bold">
-                                            {(selectedEntity.Components?.WaterSource?.SpecifiedStrength ?? 0.5).toFixed(2)} L/t
+                                            {(selectedEntity.Components?.WaterSource?.SpecifiedStrength ?? 0.5).toFixed(2)} {sim.isTimberbornSourceRate ? 'cms' : 'L/t'}
                                           </span>
                                         </div>
                                         <div className="flex gap-2 items-center">
@@ -1951,6 +2516,88 @@ export default function App() {
                                       </div>
                                     </div>
                                   )}
+
+                                  {(/StreamGauge|WaterLevelMeter|WaterMeter|DepthGauge/i.test(selectedEntity.Template || '') ||
+                                    Boolean(selectedEntity.Components?.StreamGauge || selectedEntity.Components?.StreamGaugeMono)) &&
+                                    selectedEntity.Components?.BlockObject?.Coordinates && (() => {
+                                    const gc = selectedEntity.Components.BlockObject!.Coordinates;
+                                    const sample = sim.sampleWaterAt(gc.X, gc.Y, gc.Z);
+                                    const contPct = sample.contamination * 100;
+                                    const contStatus = sample.depth <= 0.002
+                                      ? { label: 'DRY', cls: 'bg-zinc-800 text-zinc-400 border-zinc-700' }
+                                      : sample.contamination > 0.6
+                                        ? { label: 'BADWATER', cls: 'bg-orange-500/20 text-orange-300 border-orange-500/40' }
+                                        : sample.contamination > 0.05
+                                          ? { label: 'MIXED', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' }
+                                          : { label: 'CLEAN', cls: 'bg-sky-500/20 text-sky-300 border-sky-500/40' };
+                                    const angleDeg = sample.speed > 0.01 ? Math.round((Math.atan2(sample.vy, sample.vx) * 180) / Math.PI) : null;
+                                    return (
+                                      <div className="bg-cyan-950/35 rounded-xl p-3 border border-cyan-500/30 space-y-3">
+                                        <div className="flex items-center justify-between">
+                                          <div className="flex items-center gap-2">
+                                            <Waves className="w-4 h-4 text-cyan-400" />
+                                            <span className="text-xs font-bold text-cyan-200">Stream Gauge (Live)</span>
+                                          </div>
+                                          <span className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold border ${contStatus.cls}`}>
+                                            {contStatus.label}
+                                          </span>
+                                        </div>
+
+                                        <div className="space-y-2.5 bg-zinc-900/60 rounded-lg p-2.5 border border-white/5 font-mono text-xs">
+                                          <div>
+                                            <div className="flex justify-between mb-1">
+                                              <span className="text-zinc-400">Water Level (Depth)</span>
+                                              <span className="text-sky-300 font-bold">{sample.depth.toFixed(3)} m</span>
+                                            </div>
+                                            <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                                              <div
+                                                className="h-full bg-sky-400 transition-all"
+                                                style={{ width: `${Math.min(100, (sample.depth / 3.0) * 100)}%` }}
+                                              />
+                                            </div>
+                                            <div className="flex justify-between text-[10px] text-zinc-500 mt-1">
+                                              <span>Bed Z: {sample.floor}</span>
+                                              <span>Surface Z: {sample.surfaceZ.toFixed(2)}</span>
+                                            </div>
+                                          </div>
+
+                                          <div>
+                                            <div className="flex justify-between mb-1">
+                                              <span className="text-zinc-400">Flow Speed</span>
+                                              <span className="text-cyan-300 font-bold">
+                                                {sample.saturated ? `≥ ${sample.speed.toFixed(2)}` : sample.speed.toFixed(3)} v/s
+                                              </span>
+                                            </div>
+                                            <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                                              <div
+                                                className="h-full bg-cyan-400 transition-all"
+                                                style={{ width: `${Math.min(100, (sample.speed / 1.25) * 100)}%` }}
+                                              />
+                                            </div>
+                                            <div className="flex justify-between text-[10px] text-zinc-500 mt-1">
+                                              <span>Vec: ({sample.vx.toFixed(2)}, {sample.vy.toFixed(2)})</span>
+                                              <span>{angleDeg !== null ? `${angleDeg}°` : 'Still'}</span>
+                                            </div>
+                                          </div>
+
+                                          <div>
+                                            <div className="flex justify-between mb-1">
+                                              <span className="text-zinc-400">Contamination</span>
+                                              <span className={contPct > 5 ? 'text-orange-300 font-bold' : 'text-emerald-300 font-bold'}>
+                                                {contPct.toFixed(1)}%
+                                              </span>
+                                            </div>
+                                            <div className="h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                                              <div
+                                                className={`h-full transition-all ${contPct > 60 ? 'bg-orange-500' : contPct > 5 ? 'bg-emerald-400' : 'bg-sky-500'}`}
+                                                style={{ width: `${Math.min(100, contPct)}%` }}
+                                              />
+                                            </div>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()}
 
                                   <div>
                                     <label className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block mb-1">Components</label>
@@ -2063,69 +2710,94 @@ export default function App() {
 
                                   <div>
                                     <div className="flex justify-between items-center mb-1">
-                                      <label className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block">Raw Water Data</label>
+                                      <label className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block">Live Water Data</label>
                                       {(() => {
                                         const idx = selectedVoxel.y * sizeX + selectedVoxel.x;
-                                        if (waterData.columns.length > 0) {
-                                          const raw = waterData.columns[idx] || '0';
-                                          return (
-                                            <button
-                                              onClick={() => navigator.clipboard.writeText(raw)}
-                                              className="p-1 hover:bg-white/10 rounded-lg transition-colors text-zinc-400 hover:text-emerald-400"
-                                              title="Copy Raw Water Data"
-                                            >
-                                              <Copy className="w-3 h-3" />
-                                            </button>
-                                          );
-                                        }
-                                        return null;
+                                        const raw = waterData.columns[idx] || (sim.WATER[idx] > 0 ? `${sim.WATER[idx].toFixed(3)}:${sim.WATER_CONTAM[idx].toFixed(3)}` : '0');
+                                        return (
+                                          <button
+                                            onClick={() => navigator.clipboard.writeText(raw)}
+                                            className="p-1 hover:bg-white/10 rounded-lg transition-colors text-zinc-400 hover:text-emerald-400"
+                                            title="Copy Water Data"
+                                          >
+                                            <Copy className="w-3 h-3" />
+                                          </button>
+                                        );
                                       })()}
                                     </div>
                                     <div className="bg-zinc-800/50 rounded-lg px-3 py-1.5 border border-white/5 text-sm font-mono text-blue-300">
                                       {(() => {
                                         const idx = selectedVoxel.y * sizeX + selectedVoxel.x;
-
-                                        if (waterData.columns.length > 0) {
-                                          const raw = waterData.columns[idx] || '0';
-                                          if (raw.includes(':')) {
-                                            const parts = raw.split(':');
-                                            return (
-                                              <div className="space-y-0.5 text-xs">
-                                                <div className="flex justify-between"><span>Depth:</span> <span>{parts[0]}</span></div>
-                                                <div className="flex justify-between"><span>Contam:</span> <span>{parts[1] || '0'}</span></div>
-                                                <div className="flex justify-between"><span>Speed:</span> <span>{parts[2] || '0'}</span></div>
-                                                <div className="flex justify-between"><span>Comp:</span> <span>{parts[3] || '0'}</span></div>
-                                              </div>
-                                            );
-                                          }
-                                          return raw;
-                                        }
-                                        if (waterData.depths.length > 0) {
-                                          return waterData.depths[idx] || '0';
-                                        }
-                                        return 'N/A';
+                                        const sample = sim.sampleWaterAt(selectedVoxel.x, selectedVoxel.y, selectedVoxel.z);
+                                        const raw = waterData.columns[idx] || '';
+                                        const parts = raw.includes(':') ? raw.split(':') : null;
+                                        return (
+                                          <div className="space-y-0.5 text-xs">
+                                            <div className="flex justify-between"><span>Depth:</span> <span>{sample.depth.toFixed(3)} m</span></div>
+                                            <div className="flex justify-between">
+                                              <span>Speed:</span>
+                                              <span className="text-cyan-300">
+                                                {sample.saturated ? `≥ ${sample.speed.toFixed(2)}` : sample.speed.toFixed(3)} v/s
+                                              </span>
+                                            </div>
+                                            <div className="flex justify-between">
+                                              <span>Contam:</span>
+                                              <span className={sample.contamination > 0.05 ? 'text-amber-400 font-semibold' : ''}>
+                                                {(sample.contamination * 100).toFixed(1)}%
+                                              </span>
+                                            </div>
+                                            {parts && (
+                                              <div className="flex justify-between text-zinc-400"><span>Saved Floor:</span> <span>{parts[3] || '0'}</span></div>
+                                            )}
+                                            {save?.world && (
+                                              <button
+                                                onClick={() => {
+                                                  soundManager.playClick();
+                                                  const gx = selectedVoxel.x;
+                                                  const gy = selectedVoxel.y;
+                                                  const gz = sim.HGT[gy * sim.X + gx] || Math.max(1, selectedVoxel.z + 1);
+                                                  const gaugeEnt: Entity = {
+                                                    Id: `stream-gauge-${Date.now()}`,
+                                                    Template: 'StreamGauge.Folktails',
+                                                    Components: {
+                                                      BlockObject: { Coordinates: { X: gx, Y: gy, Z: gz }, Orientation: 'Cw0' },
+                                                      StreamGauge: { DepthThreshold: 0.5, ContaminationThreshold: 0.1 }
+                                                    }
+                                                  };
+                                                  const updated = { ...save.world, Entities: [...(save.world.Entities || []), gaugeEnt] };
+                                                  setSave({ ...save, world: updated });
+                                                  setSelectedEntity(gaugeEnt);
+                                                  setSelectedVoxel(null);
+                                                }}
+                                                className="mt-2 w-full py-1 px-2 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/30 text-cyan-200 text-[11px] font-sans font-medium transition-colors"
+                                              >
+                                                Place Stream Gauge Here
+                                              </button>
+                                            )}
+                                          </div>
+                                        );
                                       })()}
                                     </div>
                                   </div>
 
                                   <div>
-                                    <label className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block mb-1">Soil Data</label>
+                                    <label className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 block mb-1">Live Soil Data</label>
                                     <div className="grid grid-cols-2 gap-2">
                                       <div className="bg-zinc-800/50 rounded-lg px-3 py-1.5 border border-white/5">
                                         <span className="text-[11px] text-zinc-400 block mb-0.5">Moisture</span>
                                         <span className="text-sm font-mono text-emerald-300">
                                           {(() => {
                                             const idx = selectedVoxel.y * sizeX + selectedVoxel.x;
-                                            return soilData.moisture[idx] || '0';
+                                            return (sim.SOIL[idx] ?? 0).toFixed(3);
                                           })()}
                                         </span>
                                       </div>
                                       <div className="bg-zinc-800/50 rounded-lg px-3 py-1.5 border border-white/5">
                                         <span className="text-[11px] text-zinc-400 block mb-0.5">Contamination</span>
-                                        <span className="text-sm font-mono text-amber-400">
+                                        <span className="text-sm font-mono text-purple-300">
                                           {(() => {
                                             const idx = selectedVoxel.y * sizeX + selectedVoxel.x;
-                                            return soilData.contamination[idx] || '0';
+                                            return (sim.SOIL_CONTAM[idx] ?? 0).toFixed(3);
                                           })()}
                                         </span>
                                       </div>
@@ -2136,7 +2808,8 @@ export default function App() {
                             </div>
                           </div>
                         </motion.div>
-                      )}
+                        );
+                      })()}
                     </AnimatePresence>
 
                     {showModelEditor && editingTemplate && (
